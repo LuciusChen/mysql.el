@@ -46,7 +46,6 @@
 ;;; Code:
 
 (require 'cl-lib)
-(require 'json)
 (require 'subr-x)
 (require 'url-util)
 
@@ -179,7 +178,6 @@ also accepted."
   server-version
   connection-id
   capability-flags
-  character-set
   status-flags
   (read-idle-timeout 30)
   (sequence-id 0)
@@ -206,7 +204,6 @@ also accepted."
 (defun mysql-live-p (conn)
   "Return non-nil if MySQL CONN's network process is live."
   (and (mysql-conn-p conn)
-       (processp (mysql-conn-process conn))
        (process-live-p (mysql-conn-process conn))))
 
 (defun mysql-busy-p (conn)
@@ -250,17 +247,20 @@ also accepted."
             (list (format "Connection has a pending response — drain it before sending %s"
                           command-name)))))
 
-(defun mysql--handle-command-interruption (conn)
+(defun mysql--handle-command-interruption (conn preserve-if-drainable)
   "Preserve a drainable response on CONN, or close an unsafe connection.
+When PRESERVE-IF-DRAINABLE is non-nil and CONN is still at a response
+boundary (`response-drainable' is non-nil), mark the response pending so
+`mysql-drain-query-response' can consume it later.  Otherwise close CONN
+and clear `response-pending'.
+
 A response is drainable only while no packet of it has been consumed, so a
 later `mysql-drain-query-response' starts at a response boundary.  Once
-parsing has begun the stream position is inside the response, and a drain
-would read a row as a response header -- a row whose first byte is zero
-parses as OK and leaves the remaining rows for the next command's reader.
-Abandonment mid-response therefore closes the connection, the same
-decision the timeout path already makes."
-  (if (mysql-conn-response-drainable conn)
+parsing has begun, or once a protocol or transport error occurs, the
+stream cannot be safely drained and abandonment closes the connection."
+  (if (and preserve-if-drainable (mysql-conn-response-drainable conn))
       (setf (mysql-conn-response-pending conn) t)
+    (setf (mysql-conn-response-pending conn) nil)
     (mysql--cleanup-connection-resources
      (mysql-conn-process conn) (mysql-conn-buf conn)))
   (setf (mysql-conn-response-drainable conn) nil))
@@ -271,7 +271,8 @@ COMMAND-NAME is used in the busy-connection error message."
   (mysql--ensure-command-ready conn command-name)
   (setf (mysql-conn-busy conn) t
         (mysql-conn-response-bytes conn) 0)
-  (let (synchronized)
+  (let ((synchronized nil)
+        (preserve-if-drainable t))
     (unwind-protect
         (condition-case err
             ;; Bind throw-on-input to nil so that `while-no-input' (used by
@@ -286,13 +287,23 @@ COMMAND-NAME is used in the busy-connection error message."
           ;; usable.
           ((mysql-query-error mysql-stmt-error)
            (setq synchronized t)
+           (signal (car err) (cdr err)))
+          ;; A timeout before the first response packet is consumed leaves
+          ;; the response intact for `mysql-drain-query-response'.
+          (mysql-timeout
+           (signal (car err) (cdr err)))
+          ;; Any other error -- protocol violation, closed socket, or an
+          ;; unexpected failure -- invalidates the stream even at a boundary.
+          (error
+           (setq preserve-if-drainable nil)
            (signal (car err) (cdr err))))
-      ;; Every other exit -- a timeout, quit, throw, or an error such as
-      ;; a malformed packet -- goes through the interruption decision:
-      ;; preserve at a boundary, close mid-parse.
+      ;; Every non-synchronized exit -- timeout, quit, throw, or error --
+      ;; goes through the interruption decision: preserve only a clean
+      ;; boundary interruption, close everything else.
       (unless synchronized
-        (mysql--handle-command-interruption conn))
-      (setf (mysql-conn-busy conn) nil))))
+        (mysql--handle-command-interruption conn preserve-if-drainable))
+      (setf (mysql-conn-response-drainable conn) nil
+            (mysql-conn-busy conn) nil))))
 
 ;;;; Low-level I/O primitives
 
@@ -344,7 +355,7 @@ Advances read-offset without deleting buffer content."
   "Return CONN's live network process.
 Signal `mysql-connection-error' when CONN no longer has an open process."
   (let ((proc (mysql-conn-process conn)))
-    (if (and (processp proc) (process-live-p proc))
+    (if (process-live-p proc)
         proc
       (mysql--closed-connection-error))))
 
@@ -361,11 +372,14 @@ Unexpected process errors are re-signaled unchanged."
 (defun mysql--read-packet (conn)
   "Read one MySQL packet from CONN.
 Returns the payload as a unibyte string.  Handles packets split across
-multiple 16 MB fragments."
+multiple 16 MB fragments.  On any non-local exit before a full packet is
+consumed, restores CONN's read offset, sequence id, and response byte
+count; lifecycle cleanup is left to the enclosing command owner."
   (let ((initial-offset (mysql-conn-read-offset conn))
         (initial-sequence-id (mysql-conn-sequence-id conn))
-        (initial-response-bytes (mysql-conn-response-bytes conn)))
-    (condition-case err
+        (initial-response-bytes (mysql-conn-response-bytes conn))
+        completed)
+    (unwind-protect
         (let ((payload nil)
               (message-bytes 0)
               (more t))
@@ -399,16 +413,12 @@ multiple 16 MB fragments."
               (when (> off 0)
                 (delete-region (point-min) (+ (point-min) off))
                 (setf (mysql-conn-read-offset conn) 0))))
+          (setq completed t)
           (apply #'concat (nreverse payload)))
-      ((mysql-timeout quit)
-       (setf (mysql-conn-read-offset conn) initial-offset
-             (mysql-conn-sequence-id conn) initial-sequence-id
-             (mysql-conn-response-bytes conn) initial-response-bytes)
-       (signal (car err) (cdr err)))
-      (mysql-protocol-error
-       (mysql--cleanup-connection-resources
-        (mysql-conn-process conn) (mysql-conn-buf conn))
-       (signal (car err) (cdr err))))))
+      (unless completed
+        (setf (mysql-conn-read-offset conn) initial-offset
+              (mysql-conn-sequence-id conn) initial-sequence-id
+              (mysql-conn-response-bytes conn) initial-response-bytes)))))
 
 (defun mysql--int-le-bytes (value n)
   "Encode VALUE as a little-endian unibyte string of N bytes."
@@ -512,65 +522,47 @@ Algorithm: SHA256(password) XOR SHA256(SHA256(SHA256(password)) + salt)"
       (setq i (1+ i)))
     val))
 
-(defun mysql--parse-handshake-salt (conn packet pos salt-part1 auth-data-len)
-  "Parse the second salt part and auth plugin from handshake PACKET at POS.
-CONN, SALT-PART1, and AUTH-DATA-LEN provide context.
-Returns a plist with :salt and :auth-plugin."
-  (let ((salt-part2 ""))
-    (when (not (zerop (logand (mysql-conn-capability-flags conn)
-                              mysql--cap-secure-connection)))
-      (let ((part2-len (max 13 (- auth-data-len 8))))
-        (setq salt-part2 (substring packet pos (+ pos part2-len)))
-        (cl-incf pos part2-len)
-        ;; Remove trailing NUL if present
-        (when (and (> (length salt-part2) 0)
-                   (= (aref salt-part2 (1- (length salt-part2))) 0))
-          (setq salt-part2 (substring salt-part2 0 -1)))))
-    (let ((auth-plugin nil))
-      (when (not (zerop (logand (mysql-conn-capability-flags conn)
-                                mysql--cap-plugin-auth)))
-        (when-let* ((nul-pos (cl-position 0 packet :start pos)))
-          (setq auth-plugin (substring packet pos nul-pos))))
-      (list :salt (concat salt-part1 salt-part2)
-            :auth-plugin (or auth-plugin "mysql_native_password")))))
-
-(defun mysql--parse-handshake-body (conn packet pos salt-part1)
-  "Parse capability flags and auth data from PACKET at POS into CONN.
-SALT-PART1 is the first 8 bytes of the auth plugin data.
-Returns the result of `mysql--parse-handshake-salt'."
-  (cl-incf pos 9) ;; skip 8-byte salt-part1 + 1 filler byte
-  (setf (mysql-conn-capability-flags conn) (mysql--read-le-uint packet pos 2))
-  (cl-incf pos 2)
-  (setf (mysql-conn-character-set conn) (aref packet pos))
-  (cl-incf pos 1)
-  (setf (mysql-conn-status-flags conn) (mysql--read-le-uint packet pos 2))
-  (cl-incf pos 2)
-  ;; capability_flags high 2 bytes — merge with low
-  (setf (mysql-conn-capability-flags conn)
-        (logior (mysql-conn-capability-flags conn)
-                (ash (mysql--read-le-uint packet pos 2) 16)))
-  (cl-incf pos 2)
-  (let ((auth-data-len (aref packet pos)))
-    (cl-incf pos 11) ;; 1 auth_plugin_data_len + 10 reserved
-    (mysql--parse-handshake-salt conn packet pos salt-part1 auth-data-len)))
-
 (defun mysql--parse-handshake (conn packet)
   "Parse a HandshakeV10 PACKET and update CONN with server info.
 Returns a plist with :salt and :auth-plugin."
-  (let ((pos 0))
-    (unless (= (aref packet 0) 10)
-      (signal 'mysql-protocol-error
-              (list (format "Unsupported protocol version: %d" (aref packet 0)))))
-    (cl-incf pos)
-    ;; server_version: NUL-terminated string
-    (let ((nul-pos (cl-position 0 packet :start pos)))
-      (setf (mysql-conn-server-version conn) (substring packet pos nul-pos))
-      (setq pos (1+ nul-pos)))
-    (setf (mysql-conn-connection-id conn) (mysql--read-le-uint packet pos 4))
+  (unless (= (aref packet 0) 10)
+    (signal 'mysql-protocol-error
+            (list (format "Unsupported protocol version: %d" (aref packet 0)))))
+  (let* ((nul-pos (cl-position 0 packet :start 1))
+         (pos (1+ nul-pos))
+         (salt-part1 nil)
+         (cap-flags 0)
+         (auth-data-len 0)
+         (salt-part2 "")
+         (auth-plugin nil))
+    (setf (mysql-conn-server-version conn) (substring packet 1 nul-pos)
+          (mysql-conn-connection-id conn) (mysql--read-le-uint packet pos 4))
     (cl-incf pos 4)
-    ;; auth_plugin_data_part_1 (8 bytes) + capability flags + auth data
-    (let ((salt-part1 (substring packet pos (+ pos 8))))
-      (mysql--parse-handshake-body conn packet pos salt-part1))))
+    (setq salt-part1 (substring packet pos (+ pos 8)))
+    (cl-incf pos 9) ;; 8-byte auth_plugin_data_part_1 + 1 filler byte
+    (setq cap-flags (mysql--read-le-uint packet pos 2))
+    (cl-incf pos 3) ;; 2-byte capability_flags low + 1-byte character_set
+    (setf (mysql-conn-status-flags conn) (mysql--read-le-uint packet pos 2))
+    (cl-incf pos 2)
+    ;; capability_flags high 2 bytes -- merge with low.
+    (setq cap-flags (logior cap-flags (ash (mysql--read-le-uint packet pos 2) 16)))
+    (setf (mysql-conn-capability-flags conn) cap-flags)
+    (cl-incf pos 2)
+    (setq auth-data-len (aref packet pos))
+    (cl-incf pos 11) ;; 1-byte auth_plugin_data_len + 10 reserved bytes
+    (unless (zerop (logand cap-flags mysql--cap-secure-connection))
+      (let ((part2-len (max 13 (- auth-data-len 8))))
+        (setq salt-part2 (substring packet pos (+ pos part2-len)))
+        (cl-incf pos part2-len)
+        ;; Remove trailing NUL if present.
+        (when (and (> (length salt-part2) 0)
+                   (= (aref salt-part2 (1- (length salt-part2))) 0))
+          (setq salt-part2 (substring salt-part2 0 -1)))))
+    (unless (zerop (logand cap-flags mysql--cap-plugin-auth))
+      (when-let* ((plugin-nul (cl-position 0 packet :start pos)))
+        (setq auth-plugin (substring packet pos plugin-nul))))
+    (list :salt (concat salt-part1 salt-part2)
+          :auth-plugin (or auth-plugin "mysql_native_password"))))
 
 (defun mysql--client-capabilities (conn)
   "Compute the client capability flags for CONN."
@@ -912,7 +904,7 @@ with GnuTLS's reasons, since its own error names none."
     (setf (mysql-conn-tls conn) t)))
 
 (defun mysql--cleanup-connection-resources (proc buf)
-  "Dispose of partially opened MySQL transport resources PROC and BUF."
+  "Dispose of MySQL transport resources PROC and BUF."
   (when (process-live-p proc) (delete-process proc))
   (when (buffer-live-p buf) (kill-buffer buf)))
 
@@ -1245,18 +1237,22 @@ A malformed packet signals."
   "Read the COM_QUERY response that begins with PACKET from CONN.
 Return its `mysql-result', or signal `mysql-query-error' once the
 server's error has been consumed, which leaves CONN usable.  Any other
-failure closes CONN."
+failure leaves lifecycle cleanup to the enclosing command owner."
   (let ((response (mysql--make-query-response)))
-    (condition-case err
-        (while (not (mysql--query-response-step conn response packet))
-          (setq packet (mysql--read-packet conn)))
-      (error
-       (mysql--cleanup-connection-resources
-        (mysql-conn-process conn) (mysql-conn-buf conn))
-       (signal (car err) (cdr err))))
+    (while (not (mysql--query-response-step conn response packet))
+      (setq packet (mysql--read-packet conn)))
     (if-let* ((server-error (mysql--query-response-error response)))
         (signal (car server-error) (cdr server-error))
       (mysql--query-response-result response))))
+
+(defun mysql--read-query-response (conn)
+  "Read and handle one COM_QUERY response from CONN.
+Marks CONN drainable while waiting for the first packet so a clean
+boundary interruption can be drained later."
+  (setf (mysql-conn-response-drainable conn) t)
+  (let ((packet (mysql--read-packet conn)))
+    (setf (mysql-conn-response-drainable conn) nil)
+    (mysql--handle-query-response conn packet)))
 
 (defun mysql--send-query (conn sql)
   "Send SQL to CONN as a COM_QUERY command."
@@ -1272,10 +1268,7 @@ Signals `mysql-error' if CONN is busy with another command."
    conn "query"
    (lambda ()
      (mysql--send-query conn sql)
-     (setf (mysql-conn-response-drainable conn) t)
-     (let ((packet (mysql--read-packet conn)))
-       (setf (mysql-conn-response-drainable conn) nil)
-       (mysql--handle-query-response conn packet)))))
+     (mysql--read-query-response conn))))
 
 (defun mysql--packet-available-p (conn)
   "Return non-nil when CONN's buffer has a whole packet past its read offset.
@@ -1411,6 +1404,7 @@ has no pending response, or cannot consume the response completely."
     (signal 'mysql-error (list "Connection has no pending query response")))
   (let ((old-timeout (mysql-conn-read-idle-timeout conn))
         (start-bytes (mysql-conn-response-bytes conn))
+        (preserve-if-drainable t)
         synchronized)
     (unwind-protect
         (condition-case err
@@ -1418,24 +1412,28 @@ has no pending response, or cannot consume the response completely."
               (when read-idle-timeout
                 (setf (mysql-conn-read-idle-timeout conn) read-idle-timeout))
               (setf (mysql-conn-busy conn) t)
-              (mysql--handle-query-response conn (mysql--read-packet conn))
+              (let ((throw-on-input nil))
+                (mysql--read-query-response conn))
               (setq synchronized t)
               t)
           (mysql-query-error
            (setq synchronized t)
+           (signal (car err) (cdr err)))
+          (mysql-timeout
+           (signal (car err) (cdr err)))
+          (error
+           (setq preserve-if-drainable nil)
            (signal (car err) (cdr err))))
-      (setf (mysql-conn-busy conn) nil)
       (if synchronized
           (setf (mysql-conn-response-pending conn) nil)
-        ;; An exit part-way through the pending response cannot be
-        ;; retried: consumed packets are gone, so a second drain would
-        ;; read the remainder as a fresh response.  A partial packet
-        ;; read restores its offsets and consumes nothing, so an
-        ;; unchanged byte count means the boundary drain can be retried.
-        (when (/= (mysql-conn-response-bytes conn) start-bytes)
-          (mysql--cleanup-connection-resources
-           (mysql-conn-process conn) (mysql-conn-buf conn))))
-      (setf (mysql-conn-read-idle-timeout conn) old-timeout))))
+        ;; An exit part-way through the pending response, or a protocol or
+        ;; transport error even at the boundary, cannot be retried safely.
+        (mysql--handle-command-interruption
+         conn (and preserve-if-drainable
+                   (= (mysql-conn-response-bytes conn) start-bytes))))
+      (setf (mysql-conn-response-drainable conn) nil
+            (mysql-conn-busy conn) nil
+            (mysql-conn-read-idle-timeout conn) old-timeout))))
 
 (defun mysql--expect-definitions-eof (packet)
   "Signal `mysql-protocol-error' unless PACKET is an EOF packet.
@@ -1465,7 +1463,7 @@ query still waiting for its response fails with a connection error."
         ;; The wire is inside a response, so close without COM_QUIT.
         (mysql--finish-async conn '(mysql-connection-error "Connection closed"))
       (condition-case nil
-          (when (process-live-p (mysql-conn-process conn))
+          (progn
             ;; Send COM_QUIT
             (setf (mysql-conn-sequence-id conn) 0)
             (mysql--send-packet conn (unibyte-string #x01)))
@@ -1519,8 +1517,6 @@ Returns a cons (TYPE-CODE . UNSIGNED-FLAG)."
       (signal 'mysql-stmt-error
               (list "Integer parameter is outside the 64-bit MySQL range")))
     (cons mysql-type-longlong (if (>= value (ash 1 63)) #x80 0)))
-   ((floatp value) (cons mysql-type-var-string 0))
-   ((stringp value) (cons mysql-type-var-string 0))
    (t (cons mysql-type-var-string 0))))
 
 (defun mysql--param-type-vector (params)
@@ -1600,60 +1596,54 @@ Signals `mysql-error' if CONN is busy with another command."
           (signal 'mysql-stmt-error (list (mysql--err-packet-message packet))))
          (_ (mysql--parse-prepare-ok conn packet)))))))
 
-(defun mysql-execute (stmt &rest params)
-  "Execute prepared STMT with PARAMS and return a `mysql-result'.
-Signals `mysql-error' if STMT's connection is busy with another command."
+(defun mysql--run-execute (stmt params command-name cursor-flag handle-packet)
+  "Send COM_STMT_EXECUTE for STMT with PARAMS and handle its response.
+COMMAND-NAME is used in the busy-connection error message.  CURSOR-FLAG
+selects the server-side cursor mode.  HANDLE-PACKET is called with
+\(CONN PACKET) for a non-ERR initial response packet."
   (let ((conn (mysql-stmt-conn stmt)))
     (unless (= (length params) (mysql-stmt-param-count stmt))
       (signal 'mysql-stmt-error
               (list (format "Expected %d params, got %d"
                             (mysql-stmt-param-count stmt) (length params)))))
     (mysql--run-command-response
-     conn "prepared statement execution"
+     conn command-name
      (lambda ()
        (setf (mysql-conn-sequence-id conn) 0)
        (let* ((type-vector (mysql--param-type-vector params))
-              (packet (mysql--build-execute-packet stmt params type-vector)))
+              (packet (mysql--build-execute-packet
+                       stmt params type-vector cursor-flag)))
          (mysql--send-packet conn packet)
          (setf (mysql-stmt-parameter-types stmt) type-vector))
        (let ((packet (mysql--read-packet conn)))
-         (pcase (mysql--packet-type packet)
-           ('ok (mysql--ok-packet-result conn packet))
-           ('err
-            (signal 'mysql-stmt-error (list (mysql--err-packet-message packet))))
-           (_
-            ;; Binary result set
-            (mysql--read-binary-result-set conn packet))))))))
+         (if (eq (mysql--packet-type packet) 'err)
+             (signal 'mysql-stmt-error (list (mysql--err-packet-message packet)))
+           (funcall handle-packet conn packet)))))))
+
+(defun mysql-execute (stmt &rest params)
+  "Execute prepared STMT with PARAMS and return a `mysql-result'.
+Signals `mysql-error' if STMT's connection is busy with another command."
+  (mysql--run-execute
+   stmt params "prepared statement execution" mysql--stmt-cursor-none
+   (lambda (conn packet)
+     (if (eq (mysql--packet-type packet) 'ok)
+         (mysql--ok-packet-result conn packet)
+       ;; Binary result set
+       (mysql--read-binary-result-set conn packet)))))
 
 (defun mysql-execute-cursor (stmt &rest params)
   "Execute prepared STMT with PARAMS and return a `mysql-cursor'.
 The returned cursor must be consumed with `mysql-fetch' and may be
 closed early with `mysql-cursor-close'."
-  (let ((conn (mysql-stmt-conn stmt)))
-    (unless (= (length params) (mysql-stmt-param-count stmt))
-      (signal 'mysql-stmt-error
-              (list (format "Expected %d params, got %d"
-                            (mysql-stmt-param-count stmt) (length params)))))
-    (mysql--run-command-response
-     conn "prepared statement cursor execution"
-     (lambda ()
-       (setf (mysql-conn-sequence-id conn) 0)
-       (let* ((type-vector (mysql--param-type-vector params))
-              (packet (mysql--build-execute-packet
-                       stmt params type-vector mysql--stmt-cursor-read-only)))
-         (mysql--send-packet conn packet)
-         (setf (mysql-stmt-parameter-types stmt) type-vector))
-       (let ((packet (mysql--read-packet conn)))
-         (pcase (mysql--packet-type packet)
-           ('err
-            (signal 'mysql-stmt-error (list (mysql--err-packet-message packet))))
-           ('ok
-            (signal 'mysql-stmt-error
-                    (list "Prepared statement did not return a cursor result set")))
-           (_
-            (let* ((col-count (mysql--result-column-count packet))
-                   (columns (mysql--read-column-definitions conn col-count)))
-              (make-mysql-cursor :stmt stmt :columns columns)))))))))
+  (mysql--run-execute
+   stmt params "prepared statement cursor execution" mysql--stmt-cursor-read-only
+   (lambda (conn packet)
+     (if (eq (mysql--packet-type packet) 'ok)
+         (signal 'mysql-stmt-error
+                 (list "Prepared statement did not return a cursor result set"))
+       (let* ((col-count (mysql--result-column-count packet))
+              (columns (mysql--read-column-definitions conn col-count)))
+         (make-mysql-cursor :stmt stmt :columns columns))))))
 
 (defun mysql--build-fetch-packet (stmt row-count)
   "Build a COM_STMT_FETCH packet for STMT requesting ROW-COUNT rows."
@@ -1739,20 +1729,20 @@ COLUMNS is the column-definition list.  Return a plist with :rows,
   (let (rows)
     (cl-loop
      (let ((row-packet (mysql--read-packet conn)))
-       (cond
-        ((and (= (aref row-packet 0) #xfe) (<= (length row-packet) 9))
-         (let ((eof-info (mysql--parse-eof-packet row-packet)))
-           (when-let* ((status (plist-get eof-info :status-flags)))
-             (setf (mysql-conn-status-flags conn) status))
-           (cl-return (list :rows (nreverse rows)
-                            :warnings (plist-get eof-info :warnings)
-                            :status-flags (plist-get eof-info :status-flags)))))
-        ((= (aref row-packet 0) #xff)
-         (signal 'mysql-stmt-error
-                 (list (mysql--err-packet-message row-packet))))
-        (t
-         (push (mysql--parse-binary-row row-packet columns)
-               rows)))))))
+       (pcase (mysql--packet-type row-packet)
+         ('eof
+          (let ((eof-info (mysql--parse-eof-packet row-packet)))
+            (when-let* ((status (plist-get eof-info :status-flags)))
+              (setf (mysql-conn-status-flags conn) status))
+            (cl-return (list :rows (nreverse rows)
+                             :warnings (plist-get eof-info :warnings)
+                             :status-flags (plist-get eof-info :status-flags)))))
+         ('err
+          (signal 'mysql-stmt-error
+                  (list (mysql--err-packet-message row-packet))))
+         (_
+          (push (mysql--parse-binary-row row-packet columns)
+                rows)))))))
 
 (defun mysql--read-binary-result-set (conn first-packet)
   "Read a binary protocol result set from CONN.
@@ -1858,37 +1848,19 @@ Returns (value . new-pos)."
 
 (defun mysql--ieee754-double-to-float (data offset)
   "Decode an 8-byte IEEE 754 double-precision float from DATA at OFFSET."
-  (let* ((b0 (aref data offset))
-         (b1 (aref data (+ offset 1)))
-         (b2 (aref data (+ offset 2)))
-         (b3 (aref data (+ offset 3)))
-         (b4 (aref data (+ offset 4)))
-         (b5 (aref data (+ offset 5)))
-         (b6 (aref data (+ offset 6)))
-         (b7 (aref data (+ offset 7)))
-         (sign (if (zerop (logand b7 #x80)) 1.0 -1.0))
-         (exponent (logior (ash (logand b7 #x7f) 4)
-                           (ash b6 -4)))
-         ;; 52-bit mantissa: b6[3:0] b5 b4 b3 b2 b1 b0
-         ;; Multipliers are (expt 2.0 N) pre-computed as literals:
-         ;;   48->281474976710656.0  40->1099511627776.0  32->4294967296.0
-         ;;   24->16777216.0         16->65536.0           8->256.0
-         (mantissa (+ (* (float (logand b6 #x0f)) 281474976710656.0)
-                      (* (float b5) 1099511627776.0)
-                      (* (float b4) 4294967296.0)
-                      (* (float b3) 16777216.0)
-                      (* (float b2) 65536.0)
-                      (* (float b1) 256.0)
-                      (float b0))))
-    ;; 2^52 = 4503599627370496.0
+  (let* ((bits (mysql--read-le-uint data offset 8))
+         (sign (if (zerop (ash bits -63)) 1.0 -1.0))
+         (exponent (logand (ash bits -52) #x7ff))
+         (mantissa (logand bits #xfffffffffffff)))
     (cond
      ((= exponent 0)
-      (if (= mantissa 0.0) (* sign 0.0)
-        (* sign (ldexp (/ mantissa 4503599627370496.0) -1022))))
+      (if (= mantissa 0) (* sign 0.0)
+        (* sign (ldexp (/ (float mantissa) #x10000000000000) -1022))))
      ((= exponent #x7ff)
-      (if (= mantissa 0.0) (* sign 1.0e+INF) 0.0e+NaN))
+      (if (= mantissa 0) (* sign 1.0e+INF) 0.0e+NaN))
      (t
-      (* sign (ldexp (+ 1.0 (/ mantissa 4503599627370496.0)) (- exponent 1023)))))))
+      (* sign (ldexp (+ 1.0 (/ (float mantissa) #x10000000000000))
+                     (- exponent 1023)))))))
 
 (defun mysql--decode-binary-datetime (packet pos type)
   "Decode a binary DATE/DATETIME/TIMESTAMP of TYPE from PACKET at POS.
