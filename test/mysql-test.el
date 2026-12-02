@@ -1061,7 +1061,6 @@ offsets and consumes nothing, which keeps the boundary case retryable."
                (lambda (&rest args)
                  (setq captured-args args)
                  'fake-proc))
-              ((symbol-function 'set-process-coding-system) #'ignore)
               ((symbol-function 'set-process-filter) #'ignore)
               ((symbol-function 'set-process-sentinel)
                (lambda (_proc sentinel)
