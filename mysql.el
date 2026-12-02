@@ -1024,7 +1024,6 @@ Returns (PROCESS . BUFFER)."
                                            :service port
                                            :nowait t
                                            :coding 'binary))
-          (set-process-coding-system proc 'binary 'binary)
           (set-process-filter proc
                               (lambda (process data)
                                 (with-current-buffer buf
