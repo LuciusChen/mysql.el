@@ -2,6 +2,12 @@
 
 Notable user-visible changes are recorded here.
 
+## 0.3.1 - 2026-12-02
+
+### Fixed
+
+- A protocol or transport error while reading a synchronous command now closes the connection and clears its pending response. A timeout before the first response packet can still be drained.
+
 ## 0.3.0 - 2026-11-27
 
 ### Added
