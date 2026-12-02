@@ -935,8 +935,10 @@ The process and its buffer are cleaned up afterwards."
         (proc (make-symbol "process")))
     `(let* ((,buf (generate-new-buffer " *mysql-test-conn*"))
             (,proc (make-pipe-process :name "mysql-test-conn"
-                                      :buffer ,buf :noquery t))
+                                      :buffer ,buf :coding 'binary :noquery t))
             (,var (make-mysql-conn :process ,proc :buf ,buf)))
+       (with-current-buffer ,buf
+         (set-buffer-multibyte nil))
        (unwind-protect
            (progn ,@body)
          (when (process-live-p ,proc)
@@ -953,14 +955,16 @@ drain would read a row as a response header.  Query and statement
 errors are boundary by construction, since their ERR or OK packet is
 fully consumed before the signal, so they keep the connection usable
 without a pending drain."
-  (dolist (case '((timeout     t   preserve)
-                  (timeout     nil close)
-                  (quit        t   preserve)
-                  (quit        nil close)
-                  (throw       t   preserve)
-                  (throw       nil close)
-                  (query-error nil usable)
-                  (stmt-error  nil usable)))
+  (dolist (case '((timeout        t   preserve)
+                  (timeout        nil close)
+                  (quit           t   preserve)
+                  (quit           nil close)
+                  (throw          t   preserve)
+                  (throw          nil close)
+                  (protocol-error t   close)
+                  (protocol-error nil close)
+                  (query-error    nil usable)
+                  (stmt-error     nil usable)))
     (pcase-let ((`(,exit ,drainable ,expected) case))
       (ert-info ((format "exit: %s drainable: %s" exit drainable))
         (mysql-test--with-pipe-conn conn
@@ -974,6 +978,8 @@ without a pending drain."
                             ('timeout (signal 'mysql-timeout '("timed out")))
                             ('quit (signal 'quit nil))
                             ('throw (throw 'mysql-test-exit :aborted))
+                            ('protocol-error
+                             (signal 'mysql-protocol-error '("bad packet")))
                             ('query-error
                              (signal 'mysql-query-error '("[1064] boom")))
                             ('stmt-error
@@ -989,6 +995,7 @@ without a pending drain."
                (should-error (funcall run)
                              :type (pcase exit
                                      ('timeout 'mysql-timeout)
+                                     ('protocol-error 'mysql-protocol-error)
                                      ('query-error 'mysql-query-error)
                                      ('stmt-error 'mysql-stmt-error))))))
           (should-not (mysql-conn-busy conn))
@@ -1219,11 +1226,17 @@ collecting the tls argument of each auth attempt in call order."
   (mysql-test--with-pipe-conn conn
     (setf (mysql-conn-sequence-id conn) 3)
     (with-current-buffer (mysql-conn-buf conn)
-      (set-buffer-multibyte nil)
       (insert (unibyte-string 1 0 0 4 ?x)))
-    (should-error (mysql--read-packet conn) :type 'mysql-protocol-error)
+    (should-error
+     (mysql--run-command-response
+      conn "query"
+      (lambda ()
+        (setf (mysql-conn-response-drainable conn) t)
+        (mysql--read-packet conn)))
+     :type 'mysql-protocol-error)
     (should-not (mysql-live-p conn))
-    (should-not (buffer-live-p (mysql-conn-buf conn)))))
+    (should-not (buffer-live-p (mysql-conn-buf conn)))
+    (should-not (mysql-conn-response-pending conn))))
 
 (ert-deftest mysql-test-remote-close-keeps-final-err-packet-readable ()
   "A peer close must not corrupt an ERR packet buffered just before it.
@@ -1257,13 +1270,19 @@ of those bytes, and the parser would read prose as a packet header."
     (ert-info ((format "limits: %s" limits))
       (mysql-test--with-pipe-conn conn
         (with-current-buffer (mysql-conn-buf conn)
-          (set-buffer-multibyte nil)
           (insert (unibyte-string 3 0 0 0 ?a ?b ?c)))
         (let ((mysql-max-message-bytes (car limits))
               (mysql-max-response-bytes (cadr limits)))
-          (should-error (mysql--read-packet conn) :type 'mysql-protocol-error))
+          (should-error
+           (mysql--run-command-response
+            conn "query"
+            (lambda ()
+              (setf (mysql-conn-response-drainable conn) t)
+              (mysql--read-packet conn)))
+           :type 'mysql-protocol-error))
         (should-not (mysql-live-p conn))
-        (should-not (buffer-live-p (mysql-conn-buf conn)))))))
+        (should-not (buffer-live-p (mysql-conn-buf conn)))
+        (should-not (mysql-conn-response-pending conn))))))
 
 (ert-deftest mysql-test-auth-response-fails-closed ()
   "Unknown and incomplete authentication packets should be rejected."
