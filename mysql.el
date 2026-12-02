@@ -178,6 +178,7 @@ also accepted."
   server-version
   connection-id
   capability-flags
+  character-set
   status-flags
   (read-idle-timeout 30)
   (sequence-id 0)
@@ -541,7 +542,9 @@ Returns a plist with :salt and :auth-plugin."
     (setq salt-part1 (substring packet pos (+ pos 8)))
     (cl-incf pos 9) ;; 8-byte auth_plugin_data_part_1 + 1 filler byte
     (setq cap-flags (mysql--read-le-uint packet pos 2))
-    (cl-incf pos 3) ;; 2-byte capability_flags low + 1-byte character_set
+    (cl-incf pos 2)
+    (setf (mysql-conn-character-set conn) (aref packet pos))
+    (cl-incf pos 1)
     (setf (mysql-conn-status-flags conn) (mysql--read-le-uint packet pos 2))
     (cl-incf pos 2)
     ;; capability_flags high 2 bytes -- merge with low.
