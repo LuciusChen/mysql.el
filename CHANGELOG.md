@@ -2,6 +2,13 @@
 
 Notable user-visible changes are recorded here.
 
+## 0.3.2 - 2026-12-04
+
+### Fixed
+
+- Queries and prepared statements retain fractional seconds in TIME, DATETIME, and TIMESTAMP values.
+- Quitting a transaction body in `with-mysql-transaction` rolls back its writes.
+
 ## 0.3.1 - 2026-12-02
 
 ### Fixed
