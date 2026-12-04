@@ -200,7 +200,7 @@ Vector independently verified with Python's hashlib for password
                               :hours 13 :minutes 45 :seconds 30))
                       (list "2024-01-01 00:00:00.123456" mysql-type-datetime
                             '(:year 2024 :month 1 :day 1
-                              :hours 0 :minutes 0 :seconds 0))
+                              :hours 0 :minutes 0 :seconds 0.123456))
                       (list "0000-00-00 00:00:00" mysql-type-datetime nil)
                       (list "" mysql-type-datetime nil)
                       (list "2024-03-15 13:45:30" mysql-type-timestamp
@@ -1687,8 +1687,6 @@ error 1049, but `mysql-connect' signaled an authentication error."
     (mysql-query conn "CREATE TEMPORARY TABLE _mysql_el_multi_row (id INT, name VARCHAR(20))")
     (mysql-query conn "INSERT INTO _mysql_el_multi_row VALUES (1, 'one'), (2, 'two'), (3, 'three')")
     (let ((result (mysql-query conn "SELECT id, name FROM _mysql_el_multi_row ORDER BY id")))
-      (should (mysql-result-p result))
-      (should (= (length (mysql-result-rows result)) 3))
       (should (equal (mysql-result-rows result)
                      '((1 "one") (2 "two") (3 "three")))))))
 
@@ -1753,20 +1751,19 @@ error 1049, but `mysql-connect' signaled an authentication error."
   "Test DATE, TIME, DATETIME, TIMESTAMP column parsing."
   (mysql-test--with-conn conn
     (mysql-query conn "CREATE TEMPORARY TABLE _mysql_el_dt (
-       d DATE, t TIME, dt DATETIME, ts TIMESTAMP NULL)")
+       d DATE, t TIME(6), dt DATETIME(6), ts TIMESTAMP(6) NULL)")
     (mysql-query conn "INSERT INTO _mysql_el_dt VALUES
-       ('2024-03-15', '13:45:30', '2024-03-15 13:45:30', '2024-03-15 13:45:30')")
-    (let* ((result (mysql-query conn "SELECT * FROM _mysql_el_dt"))
-           (row (car (mysql-result-rows result))))
-      ;; DATE
-      (should (equal (nth 0 row) '(:year 2024 :month 3 :day 15)))
-      ;; TIME
-      (should (equal (nth 1 row) '(:hours 13 :minutes 45 :seconds 30 :negative nil)))
-      ;; DATETIME
-      (should (= (plist-get (nth 2 row) :year) 2024))
-      (should (= (plist-get (nth 2 row) :hours) 13))
-      ;; TIMESTAMP
-      (should (= (plist-get (nth 3 row) :year) 2024)))))
+       ('2024-03-15', '-13:45:30.654321', '2024-03-15 13:45:30.123456', '2024-03-15 13:45:30.123456')")
+    (let* ((sql "SELECT * FROM _mysql_el_dt")
+           (stmt (mysql-prepare conn sql))
+           (datetime '(:year 2024 :month 3 :day 15 :hours 13 :minutes 45 :seconds 30.123456)))
+      (unwind-protect
+          (dolist (result (list (mysql-query conn sql) (mysql-execute stmt)))
+            (should (equal (mysql-result-rows result)
+                           (list (list '(:year 2024 :month 3 :day 15)
+                                       '(:hours 13 :minutes 45 :seconds 30.654321 :negative t)
+                                       datetime datetime)))))
+        (mysql-stmt-close stmt)))))
 
 (ert-deftest mysql-test-live-bit-enum-set ()
   :tags '(:mysql-live)
@@ -1813,15 +1810,18 @@ error 1049, but `mysql-connect' signaled an authentication error."
 
 (ert-deftest mysql-test-live-transaction-rollback ()
   :tags '(:mysql-live)
-  "Test with-mysql-transaction rolls back on error."
+  "Both errors and a user quit roll back the insert."
   (mysql-test--with-conn conn
     (mysql-query conn "CREATE TEMPORARY TABLE _mysql_el_tx2 (id INT)")
-    (ignore-errors
-      (with-mysql-transaction conn
-        (mysql-query conn "INSERT INTO _mysql_el_tx2 VALUES (1)")
-        (error "Intentional error")))
-    (let ((result (mysql-query conn "SELECT COUNT(*) FROM _mysql_el_tx2")))
-      (should (= (car (car (mysql-result-rows result))) 0)))))
+    (dolist (exit '(error quit))
+      (should (eq exit
+                  (condition-case err
+                      (with-mysql-transaction conn
+                        (mysql-query conn "INSERT INTO _mysql_el_tx2 VALUES (1)")
+                        (signal exit nil))
+                    ((error quit) (car err)))))
+      (should-not (mysql-in-transaction-p conn))
+      (should (equal (mysql-result-rows (mysql-query conn "SELECT id FROM _mysql_el_tx2")) nil)))))
 
 (ert-deftest mysql-test-live-autocommit-toggle ()
   :tags '(:mysql-live)

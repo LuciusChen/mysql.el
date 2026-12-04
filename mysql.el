@@ -783,19 +783,21 @@ Returns (:year Y :month M :day D), or nil for zero dates."
             :month (string-to-number m)
             :day (string-to-number d)))))
 
+(defun mysql--parse-seconds (text)
+  "Read seconds from TEXT, keeping whole seconds as integers."
+  (string-to-number (string-trim-right text "\\.0+")))
+
 (defun mysql--parse-time (value)
   "Parse MySQL TIME VALUE \"[-]HH:MM:SS[.ffffff]\" into a plist.
 Returns (:hours H :minutes M :seconds S :negative BOOL)."
   (if (string-empty-p value)
       nil
     (let* ((negative (string-prefix-p "-" value))
-           (s (if negative (substring value 1) value))
-           (dot-pos (string-search "." s))
-           (time-part (if dot-pos (substring s 0 dot-pos) s)))
+           (time-part (if negative (substring value 1) value)))
       (pcase-let ((`(,h ,m ,sec) (split-string time-part ":")))
         (list :hours (string-to-number h)
               :minutes (string-to-number m)
-              :seconds (string-to-number sec)
+              :seconds (mysql--parse-seconds sec)
               :negative negative)))))
 
 (defun mysql--parse-datetime (value)
@@ -807,17 +809,15 @@ or nil for zero datetimes."
       nil
     (let* ((space-pos (string-search " " value))
            (date-part (substring value 0 space-pos))
-           (time-part (if space-pos (substring value (1+ space-pos)) "00:00:00"))
-           (dot-pos (string-search "." time-part))
-           (time-base (if dot-pos (substring time-part 0 dot-pos) time-part)))
+           (time-part (if space-pos (substring value (1+ space-pos)) "00:00:00")))
       (pcase-let ((`(,y ,mo ,d) (split-string date-part "-"))
-                  (`(,h ,mi ,s) (split-string time-base ":")))
+                  (`(,h ,mi ,s) (split-string time-part ":")))
         (list :year (string-to-number y)
               :month (string-to-number mo)
               :day (string-to-number d)
               :hours (string-to-number h)
               :minutes (string-to-number mi)
-              :seconds (string-to-number s))))))
+              :seconds (mysql--parse-seconds s))))))
 
 (defun mysql--parse-bit (value)
   "Parse MySQL BIT binary VALUE into an integer."
@@ -1865,6 +1865,12 @@ Returns (value . new-pos)."
       (* sign (ldexp (+ 1.0 (/ (float mantissa) #x10000000000000))
                      (- exponent 1023)))))))
 
+(defun mysql--binary-seconds (packet pos fractional)
+  "Read seconds at POS in PACKET, with trailing microseconds if FRACTIONAL."
+  (let ((seconds (aref packet pos))
+        (micros (if fractional (mysql--read-le-uint packet (1+ pos) 4) 0)))
+    (if (zerop micros) seconds (/ (+ (* seconds 1000000) micros) 1000000.0))))
+
 (defun mysql--decode-binary-datetime (packet pos type)
   "Decode a binary DATE/DATETIME/TIMESTAMP of TYPE from PACKET at POS.
 Returns (value . new-pos)."
@@ -1887,7 +1893,7 @@ Returns (value . new-pos)."
              (day (aref packet (+ pos 3)))
              (hours (aref packet (+ pos 4)))
              (minutes (aref packet (+ pos 5)))
-             (seconds (aref packet (+ pos 6))))
+             (seconds (mysql--binary-seconds packet (+ pos 6) (= len 11))))
          (cons (list :year year :month month :day day
                      :hours hours :minutes minutes :seconds seconds)
                (+ pos len))))
@@ -1906,7 +1912,7 @@ Returns (value . new-pos)."
              (days (mysql--read-le-uint packet (1+ pos) 4))
              (hours (aref packet (+ pos 5)))
              (minutes (aref packet (+ pos 6)))
-             (seconds (aref packet (+ pos 7))))
+             (seconds (mysql--binary-seconds packet (+ pos 7) (= len 12))))
          (cons (list :hours (+ (* days 24) hours)
                      :minutes minutes :seconds seconds
                      :negative negative)
@@ -1928,17 +1934,21 @@ The connection is automatically closed when BODY exits."
 (defmacro with-mysql-transaction (conn &rest body)
   "Execute BODY inside a SQL transaction on CONN.
 Issues BEGIN before BODY.  If BODY completes normally, issues COMMIT.
-If BODY signals an error, issues ROLLBACK before re-raising."
+If BODY exits early, roll back the transaction."
   (declare (indent 1))
-  (let ((c (make-symbol "conn")))
-    `(let ((,c ,conn))
+  (let ((c (make-symbol "conn"))
+        (committed (make-symbol "committed")))
+    `(let ((,c ,conn) ,committed)
        (mysql-query ,c "BEGIN")
-       (condition-case err
+       (unwind-protect
            (prog1 (progn ,@body)
-             (mysql-query ,c "COMMIT"))
-         (error
-         (mysql-query ,c "ROLLBACK")
-          (signal (car err) (cdr err)))))))
+             (mysql-commit ,c)
+             (setq ,committed t))
+         (unless ,committed
+           ;; A pending response prevents ROLLBACK.  Close the session in
+           ;; that case and let the original error or quit reach the caller.
+           (condition-case nil (mysql-rollback ,c)
+             (mysql-error (mysql-disconnect ,c))))))))
 
 (defun mysql-autocommit-p (conn)
   "Return non-nil when MySQL CONN has autocommit enabled.
