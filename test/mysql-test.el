@@ -785,53 +785,48 @@ command.  Assert bytes and write counts rather than a wall-clock threshold."
          writes expected-lengths)
         (should (= sequence (mysql-conn-sequence-id conn)))))))
 
+(defmacro mysql-test--with-pipe-conn (var &rest body)
+  "Run BODY with VAR bound to a `mysql-conn' over a fresh pipe process.
+The process and its buffer are cleaned up afterwards."
+  (declare (indent 1) (debug (symbolp body)))
+  (let ((buf (make-symbol "buffer"))
+        (proc (make-symbol "process")))
+    `(let* ((,buf (generate-new-buffer " *mysql-test-conn*"))
+            (,proc (make-pipe-process :name "mysql-test-conn"
+                                      :buffer ,buf :coding 'binary :noquery t))
+            (,var (make-mysql-conn :process ,proc :buf ,buf)))
+       (with-current-buffer ,buf
+         (set-buffer-multibyte nil))
+       (unwind-protect
+           (progn ,@body)
+         (when (process-live-p ,proc)
+           (delete-process ,proc))
+         (when (buffer-live-p ,buf)
+           (kill-buffer ,buf))))))
+
 (ert-deftest mysql-test-send-packet-reports-closed-connection ()
   "Sending on a closed process should signal `mysql-connection-error'."
-  (let* ((proc (make-process :name "mysql-test-closed"
-                             :buffer nil
-                             :command (list "cat")))
-         (buf (generate-new-buffer " *mysql-test-closed*"))
-         (conn (make-mysql-conn :process proc :buf buf)))
-    (unwind-protect
-        (progn
-          (delete-process proc)
-          (should-error (mysql--send-packet conn "x")
-                        :type 'mysql-connection-error))
-      (when (process-live-p proc)
-        (delete-process proc))
-      (when (buffer-live-p buf)
-        (kill-buffer buf)))))
+  (mysql-test--with-pipe-conn conn
+    (delete-process (mysql-conn-process conn))
+    (should-error (mysql--send-packet conn "x") :type 'mysql-connection-error)))
 
 (ert-deftest mysql-test-disconnect-cleans-up-after-closed-connection ()
   "Disconnect should still clean up when COM_QUIT sees a closed connection."
-  (let ((buf (generate-new-buffer " *mysql-test-disconnect-closed*"))
-        deleted)
-    (unwind-protect
-        (cl-letf (((symbol-function 'process-live-p) (lambda (_proc) t))
-                  ((symbol-function 'mysql--send-packet)
-                   (lambda (&rest _args)
-                     (signal 'mysql-connection-error '("Connection closed"))))
-                  ((symbol-function 'delete-process)
-                   (lambda (_proc) (setq deleted t))))
-          (mysql-disconnect (make-mysql-conn :process 'fake-proc :buf buf))
-          (should deleted)
-          (should-not (buffer-live-p buf)))
-      (when (buffer-live-p buf)
-        (kill-buffer buf)))))
+  (mysql-test--with-pipe-conn conn
+    (cl-letf (((symbol-function 'mysql--send-packet)
+               (lambda (&rest _args)
+                 (signal 'mysql-connection-error '("Connection closed")))))
+      (mysql-disconnect conn)
+      (should-not (process-live-p (mysql-conn-process conn)))
+      (should-not (buffer-live-p (mysql-conn-buf conn))))))
 
 (ert-deftest mysql-test-disconnect-propagates-unexpected-send-error ()
   "Disconnect should not swallow non-connection failures from COM_QUIT."
-  (let ((buf (generate-new-buffer " *mysql-test-disconnect-error*")))
-    (unwind-protect
-        (cl-letf (((symbol-function 'process-live-p) (lambda (_proc) t))
-                  ((symbol-function 'mysql--send-packet)
-                   (lambda (&rest _args)
-                     (error "Unexpected write failure"))))
-          (should-error
-           (mysql-disconnect (make-mysql-conn :process 'fake-proc :buf buf))
-           :type 'error))
-      (when (buffer-live-p buf)
-        (kill-buffer buf)))))
+  (mysql-test--with-pipe-conn conn
+    (cl-letf (((symbol-function 'process-send-string)
+               (lambda (_proc _bytes) (error "Unexpected write failure"))))
+      (should (equal (should-error (mysql-disconnect conn))
+                     '(error "Unexpected write failure"))))))
 
 (ert-deftest mysql-test-select-database-updates-cache-after-use ()
   "Test `mysql-select-database' updates CONN after a successful USE."
@@ -926,25 +921,6 @@ that `mysql-current-database' returns.  NULL means no database."
                                   (lambda () (setq called t)))
      :type 'mysql-error)
     (should-not called)))
-
-(defmacro mysql-test--with-pipe-conn (var &rest body)
-  "Run BODY with VAR bound to a `mysql-conn' over a fresh pipe process.
-The process and its buffer are cleaned up afterwards."
-  (declare (indent 1) (debug (symbolp body)))
-  (let ((buf (make-symbol "buffer"))
-        (proc (make-symbol "process")))
-    `(let* ((,buf (generate-new-buffer " *mysql-test-conn*"))
-            (,proc (make-pipe-process :name "mysql-test-conn"
-                                      :buffer ,buf :coding 'binary :noquery t))
-            (,var (make-mysql-conn :process ,proc :buf ,buf)))
-       (with-current-buffer ,buf
-         (set-buffer-multibyte nil))
-       (unwind-protect
-           (progn ,@body)
-         (when (process-live-p ,proc)
-           (delete-process ,proc))
-         (when (buffer-live-p ,buf)
-           (kill-buffer ,buf))))))
 
 (ert-deftest mysql-test-command-interruption-matrix ()
   "Every command abandonment closes or preserves by where the stream stopped.
