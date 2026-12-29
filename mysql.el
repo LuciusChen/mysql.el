@@ -640,12 +640,12 @@ Returns a plist with :affected-rows, :last-insert-id, :status-flags, :warnings."
           :status-flags status-flags
           :warnings warnings)))
 
-(defun mysql--parse-eof-packet (packet)
-  "Parse an EOF_Packet from PACKET.
-Returns a plist with :warnings and :status-flags."
+(defun mysql--result-eof (conn packet)
+  "Update CONN from the final EOF PACKET and return its result metadata."
   (when (<= 5 (length packet))
-    (list :warnings (mysql--read-le-uint packet 1 2)
-          :status-flags (mysql--read-le-uint packet 3 2))))
+    (let ((status (mysql--read-le-uint packet 3 2)))
+      (setf (mysql-conn-status-flags conn) status)
+      (list :warnings (mysql--read-le-uint packet 1 2) :status-flags status))))
 
 (defun mysql--parse-err-packet (packet)
   "Parse an ERR_Packet from PACKET (first byte 0xFF already verified).
@@ -851,7 +851,7 @@ represent every value the type exists to keep exact."
        (json-parse-string s)))
     (_ (if (mysql--binary-string-column-p column)
            value
-         (decode-coding-string value 'utf-8)))))
+         (decode-coding-string value 'utf-8-unix)))))
 
 (defun mysql--parse-value (value type-or-column)
   "Parse string VALUE according to TYPE-OR-COLUMN.
@@ -989,15 +989,9 @@ PASSWORD is the plaintext password; TLS non-nil means upgrade to TLS first."
       (signal 'mysql-connection-error
               (list (format "Failed to connect to %s:%s" host port))))))
 
-(defun mysql--process-sentinel (process event)
-  "Record MySQL PROCESS termination EVENT without touching its wire buffer.
-The default sentinel inserts EVENT text into the process buffer at the
-process mark -- ahead of any unread server bytes -- so a final ERR
-packet sent just before the peer closed would parse as prose instead
-of protocol data.  An asynchronous query still waiting for its response
-fails."
+(defun mysql--process-sentinel (process _event)
+  "Finish pending work on PROCESS without adding close text to the wire buffer."
   (unless (process-live-p process)
-    (process-put process 'mysql-error (string-trim event))
     (when-let* ((conn (process-get process 'mysql-conn)))
       (mysql--finish-async
        conn '(mysql-connection-error "Connection closed by server")))))
@@ -1218,13 +1212,11 @@ A malformed packet signals."
      (t
       (pcase (mysql--packet-type packet)
         ('eof
-         (when-let* ((status (plist-get (mysql--parse-eof-packet packet)
-                                        :status-flags)))
-           (setf (mysql-conn-status-flags conn) status))
          (setf (mysql--query-response-result response)
                (make-mysql-result
                 :connection conn
                 :columns (mysql--query-response-columns response)
+                :warnings (plist-get (mysql--result-eof conn packet) :warnings)
                 :rows (unless (mysql--query-response-consume response)
                         (nreverse (mysql--query-response-rows response))))))
         ('err (setf (mysql--query-response-error response)
@@ -1734,12 +1726,8 @@ COLUMNS is the column-definition list.  Return a plist with :rows,
      (let ((row-packet (mysql--read-packet conn)))
        (pcase (mysql--packet-type row-packet)
          ('eof
-          (let ((eof-info (mysql--parse-eof-packet row-packet)))
-            (when-let* ((status (plist-get eof-info :status-flags)))
-              (setf (mysql-conn-status-flags conn) status))
-            (cl-return (list :rows (nreverse rows)
-                             :warnings (plist-get eof-info :warnings)
-                             :status-flags (plist-get eof-info :status-flags)))))
+          (cl-return (plist-put (mysql--result-eof conn row-packet)
+                                :rows (nreverse rows))))
          ('err
           (signal 'mysql-stmt-error
                   (list (mysql--err-packet-message row-packet))))
@@ -1751,12 +1739,11 @@ COLUMNS is the column-definition list.  Return a plist with :rows,
   "Read a binary protocol result set from CONN.
 FIRST-PACKET contains the column count.  Returns a `mysql-result'."
   (let* ((col-count (mysql--result-column-count first-packet))
-         (columns (mysql--read-column-definitions conn col-count)))
-    (make-mysql-result
-     :connection conn
-     :columns columns
-     :rows (plist-get (mysql--read-binary-rows-with-status conn columns)
-                      :rows))))
+         (columns (mysql--read-column-definitions conn col-count))
+         (read (mysql--read-binary-rows-with-status conn columns)))
+    (make-mysql-result :connection conn :columns columns
+                       :rows (plist-get read :rows)
+                       :warnings (plist-get read :warnings))))
 
 (defun mysql--binary-null-p (null-bitmap col-index)
   "Check if column COL-INDEX is NULL in NULL-BITMAP.

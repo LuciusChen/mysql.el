@@ -2,6 +2,12 @@
 
 Notable user-visible changes are recorded here.
 
+## Unreleased
+
+### Fixed
+
+- Queries and prepared statements preserve CRLF in text values and report warnings from the final result packet.
+
 ## 0.3.2 - 2026-12-04
 
 ### Fixed

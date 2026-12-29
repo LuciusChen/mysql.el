@@ -691,7 +691,7 @@ path is covered by `mysql-test-lenenc-int-from-string-rejects-truncated'."
                          (when with-row
                            (list (if binary (unibyte-string 0 0 42 0 0 0)
                                    (unibyte-string 2 ?4 ?2))))
-                         (list (unibyte-string #xfe 0 0 status 0)))))
+                         (list (unibyte-string #xfe 2 0 status 0)))))
             (cl-letf (((symbol-function 'mysql--send-packet) #'ignore)
                       ((symbol-function 'mysql--read-packet)
                        (lambda (_conn) (pop packets)))
@@ -703,6 +703,7 @@ path is covered by `mysql-test-lenenc-int-from-string-rejects-truncated'."
                               (mysql-query conn "SELECT id FROM items"))))
                 (should (equal (mysql-result-rows result)
                                (when with-row '((42)))))
+                (should (= (mysql-result-warnings result) 2))
                 (should (= (mysql-conn-status-flags conn) status))
                 (should (eq (mysql-in-transaction-p conn)
                             (not (zerop (logand status 1)))))
@@ -724,14 +725,6 @@ path is covered by `mysql-test-lenenc-int-from-string-rejects-truncated'."
         (should (mysql-in-transaction-p conn))
         (should-not (mysql-autocommit-p conn))
         (should (eq (mysql-cursor-exhausted-p cursor) (= status 129)))))))
-
-(ert-deftest mysql-test-parse-eof-packet ()
-  "Test EOF packet status parsing."
-  (let ((info (mysql--parse-eof-packet
-               (unibyte-string #xfe #x02 #x00 #x80 #x00))))
-    (should (= (plist-get info :warnings) 2))
-    (should (= (plist-get info :status-flags)
-               mysql--server-status-last-row-sent))))
 
 (ert-deftest mysql-test-connection-state-accessors ()
   "Test public connection state accessors."
@@ -1233,7 +1226,6 @@ of those bytes, and the parser would read prose as a packet header."
       ;; The remote peer closes after sending its final packet.
       (delete-process proc)
       (accept-process-output nil 0.05)
-      (should (process-get proc 'mysql-error))
       (let ((packet (mysql--read-packet conn)))
         (should (eq (mysql--packet-type packet) 'err))
         (let ((err (mysql--parse-err-packet packet)))
@@ -1912,14 +1904,14 @@ error 1049, but `mysql-connect' signaled an authentication error."
        i INT, f DOUBLE, s VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, d DATE, dt DATETIME)")
     (let ((stmt (mysql-prepare conn
                   "INSERT INTO _mysql_el_bt VALUES (?, ?, ?, '2024-03-15', '2024-03-15 10:30:00')")))
-      (mysql-execute stmt 42 3.14 "南京")
+      (mysql-execute stmt 42 3.14 "南京\r\n上海")
       (mysql-stmt-close stmt))
     (let ((result (mysql-query conn "SELECT * FROM _mysql_el_bt")))
       (let ((row (car (mysql-result-rows result))))
         (should (= (nth 0 row) 42))
         ;; Float comes back via text protocol
         (should (< (abs (- (nth 1 row) 3.14)) 0.001))
-        (should (equal (nth 2 row) "南京"))))))
+        (should (equal (nth 2 row) "南京\r\n上海"))))))
 
 ;;;; Live tests — TLS (require mysql-test-tls-enabled)
 
